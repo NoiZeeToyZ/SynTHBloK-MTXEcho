@@ -3,12 +3,12 @@
 A free VCV Rack 2 module by **NoiZee ToyZ**, part of **[SynTHBloK](https://github.com/NoiZeeToyZ/SynTHBloK)**.
 
 > **To use it, install SynTHBloK.** This repo shows the module's code, pictures and history. The module itself ships
-> in SynTHBloK 2.4.3, the one free plugin with all 31 NoiZee ToyZ modules, so it never shows up twice in your rack.
+> in SynTHBloK 2.4.4, the one free plugin with all 31 NoiZee ToyZ modules, so it never shows up twice in your rack.
 > In VCV Rack: **Library**, search **SynTHBloK**, **Add**. Or download it from the [SynTHBloK releases](https://github.com/NoiZeeToyZ/SynTHBloK/releases).
 
-<img src="images/Echo.png" height="380" alt="MTX-ECHO in VCV Rack">
+<img src="images/Echo.png" height="380" alt="ECHO LOOP in VCV Rack">
 
-A stereo delay with 12 types, and a 60-second stereo looper that keeps time with your song. It used to be called MTX-ECHO, and Rack's module browser still lists it by that name.
+A stereo delay with 12 types, and a 60-second stereo looper that keeps time with your song. Versions before 2.4.3 list it in Rack's module browser as MTX-ECHO.
 
 ## First patch
 
@@ -58,7 +58,7 @@ Right-click, **Built-in presets**, for 48 more: DRUMS, SYNTH, CINEMATIC, DUB, LO
 | **FREE**, **1 BT** to **8 BAR** | How long to record. FREE records until you press REC or PLAY. |
 | **COUNT** | Waits 1 to 4 beats before recording |
 | **MON**, **LVL** | MON plays your input and silences the loop. LVL plays the loop. |
-| **RUN**, **RESET** | Stop and start the loop, and send it back to its start |
+| **RUN**, **RESET** | Stop and start the loop and the echo, and send the loop back to its start |
 
 The loop is saved with your patch.
 
@@ -79,7 +79,8 @@ Each pad is one eighth of the loop, and the bright pad shows where the loop is.
 |---|---|
 | **IN L**, **IN R** | Audio in. A mono cable in L feeds both sides. |
 | **CLOCK** | Clock, 1/16 notes. Right-click, **Clock pulse length**, for 1/8 or 1/4. |
-| **RUN**, **RESET** | Triggers press those buttons |
+| **RUN** | A gate runs the loop and the echo while it is high. A short trigger stops or starts them. |
+| **RESET** | A trigger sends the loop back to its start |
 | **REC**, **PLAY**, **ONCE**, **UNDO**, **CLEAR** | A trigger presses that looper button |
 | **L**, **R** | Audio out |
 
@@ -87,7 +88,7 @@ Right-click, **Trails on bypass**, to choose whether the repeats ring out when y
 
 ## In this repo
 
-Module: **MTX-ECHO**. Code as in SynTHBloK 2.4.3:
+Module: **ECHO LOOP**. Code as in SynTHBloK 2.4.4:
 
 - [`src/BoldFont.hpp`](src/BoldFont.hpp)
 - [`src/EchoLoopUi.hpp`](src/EchoLoopUi.hpp)

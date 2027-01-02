@@ -141,8 +141,10 @@ struct SynTHBloKEcho : Module, songlink::Member {
     float timeSeen = -1.f, subSeen = -1.f;
 
     bool running = true, wasPlaying = false, restartReq = false, replacing = false, takeClosed = false;
-    float resetFlash = 0.f, listenSm = 0.f, gateSm = 1.f, inPk = 0.f, fbL = 0.f, fbR = 0.f;
-    dsp::SchmittTrigger runTrig, rstTrig, rstBtnTrig;
+    bool cut = false;
+    int wipe = -1;
+    float runSm = 1.f, resetFlash = 0.f, listenSm = 0.f, gateSm = 1.f, inPk = 0.f, fbL = 0.f, fbR = 0.f;
+    dsp::SchmittTrigger rstTrig, rstBtnTrig;
     bool padPrev[8] = {};
     int pend = -1, gateOff = 0, accent = 0, prevSt = 0, swapsSeen = 0, takeGen = 0;
     bool stereo = false, uStereo = false;
@@ -211,7 +213,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
                      {"JUMP: a pad plays from that eighth", "GATE: a pad gates that eighth on / off (right-click: accent)"});
         configParam(CHOP_PARAM, 1.f, 8.f, 8.f, "Chop: the loop repeats this many eighths from where it plays (8: whole)", "/8");
         getParamQuantity(CHOP_PARAM)->snapEnabled = true;
-        configSwitch(RUN_PARAM, 0.f, 1.f, 1.f, "Run: stop / start the loop (a trigger at RUN toggles it)", {"Stopped", "Running"});
+        configSwitch(RUN_PARAM, 0.f, 1.f, 1.f, "Run: stop / start the loop and the echo (RUN jack: follows a run gate, a trigger toggles it)", {"Stopped", "Running"});
         configButton(RESET_PARAM, "Reset: the loop from the top (a trigger at RESET does too)");
         configButton(RUNBTN_PARAM, "Run: press to start / stop");
         for (int i = 0; i < 8; i++) configButton(PAD_PARAM + i, string::f("Pad: eighth %d of the loop", i + 1));
@@ -230,7 +232,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
         configInput(ONCE_INPUT, "Loop play once trigger");
         configInput(UNDO_INPUT, "Loop undo / redo trigger");
         configInput(CLEAR_INPUT, "Loop clear trigger");
-        configInput(RUN_INPUT, "Run (trigger: stops / starts the loop)");
+        configInput(RUN_INPUT, "Run (gate: the loop and echo run while it is high; trigger: stops / starts them)");
         configInput(RESET_INPUT, "Reset (trigger: the loop from the top)");
         configOutput(OUT_L_OUTPUT, "Left");
         configOutput(OUT_R_OUTPUT, "Right");
@@ -326,8 +328,10 @@ struct SynTHBloKEcho : Module, songlink::Member {
         const int to = rollStart + ((ghost - rollStart) % rl + rl) % rl;
         if (lp.pos != to) lp.jump(to);
     }
+    void wake() { if (!running && !inputs[RUN_INPUT].isConnected()) params[RUN_PARAM].setValue(1.f); }
     void act(int b) {
         EchoLooper& lp = looper;
+        if (b < 3) wake();
         switch (b) {
             case 0: {
                 if (lp.st == EchoLooper::REC && lp.locked && lp.arm == EchoLooper::A_NONE && lp.curBeat > 0.f
@@ -428,9 +432,38 @@ struct SynTHBloKEcho : Module, songlink::Member {
         return edge;
     }
 
+    bool runHigh = false, runHit = false, runGate = false;
+    float runT = 0.f;
+    void runJack(float dt) {
+        if (!inputs[RUN_INPUT].isConnected()) { runHigh = runHit = runGate = false; return; }
+        const bool high = inputs[RUN_INPUT].getVoltage() >= (runHigh ? 0.1f : 1.f);
+        if (high && !runHigh) {
+            runT = 0.f; runGate = false;
+            runHit = params[RUN_PARAM].getValue() > 0.5f;
+            if (!runHit) params[RUN_PARAM].setValue(1.f);
+        } else if (high && !runGate) {
+            runT += dt;
+            if (runT >= 0.03f) { runGate = true; runHit = false; }
+        } else if (!high && runHigh) {
+            if (runGate || runHit) params[RUN_PARAM].setValue(0.f);
+            runGate = runHit = false;
+        }
+        runHigh = high;
+    }
+
+    float rateDt = -1.f, k10 = 0.f, k20 = 0.f, k1 = 0.f, k4 = 0.f, kDuckUp = 0.f, kDuckDn = 0.f, kPk = 0.f, kLow = 0.f;
+    EcMemo mSlap, mFree;
+    int quiet = 0;
     void process(const ProcessArgs& args) override {
         const float sr = args.sampleRate, dt = args.sampleTime;
-        auto smooth = [&](float& v, float target, float tau) { v += (target - v) * (1.f - std::exp(-dt / tau)); };
+        if (dt != rateDt) {
+            rateDt = dt;
+            auto k = [dt](float tau) { return 1.f - std::exp(-dt / tau); };
+            k10 = k(0.01f); k20 = k(0.02f); k1 = k(0.001f); k4 = k(0.004f); kDuckUp = k(0.002f); kDuckDn = k(0.15f);
+            kPk = std::exp(-dt / 0.3f);
+            kLow = 1.f - std::exp(-2.f * (float)M_PI * 160.f * dt);
+        }
+        auto smooth = [](float& v, float target, float k) { v += (target - v) * k; };
         const float songG = songPoll(dt);
 
         static const float kPpq[3] = {4.f, 2.f, 1.f};
@@ -489,18 +522,18 @@ struct SynTHBloKEcho : Module, songlink::Member {
         if ((float)sub != subSeen) { freeTime = false; timeSeen = kv; subSeen = (float)sub; }
         else if (std::fabs(kv - timeSeen) > 0.002f) { timeSeen = kv; if (curType != ET_SLAP && beat > 0.f) freeTime = true; }
         float T, T2 = 0.f;
-        if (curType == ET_SLAP) T = 0.02f * std::pow(15.f, kv);
+        if (curType == ET_SLAP) T = 0.02f * mSlap(kv, [](float x) { return std::pow(15.f, x); });
         else if (beat > 0.f && !freeTime) {
             T = beat * kEchoSub[sub].a; T2 = beat * kEchoSub[sub].b;
             while (T > 7.f) { T *= 0.5f; T2 *= 0.5f; }
         } else {
-            T = 0.02f * std::pow(350.f, kv);
+            T = 0.02f * mFree(kv, [](float x) { return std::pow(350.f, x); });
             if (kEchoSub[sub].b > 0.f) T2 = T * kEchoSub[sub].b / kEchoSub[sub].a;
         }
         timeNow = T;
 
         bool kick = false;
-        if (runTrig.process(inputs[RUN_INPUT].getVoltage(), 0.1f, 1.f)) params[RUN_PARAM].setValue(params[RUN_PARAM].getValue() > 0.5f ? 0.f : 1.f);
+        runJack(dt);
         if (params[RUNBTN_PARAM].getValue() > 0.5f) {
             if (!btnPrev[6]) params[RUN_PARAM].setValue(params[RUN_PARAM].getValue() > 0.5f ? 0.f : 1.f);
             btnPrev[6] = true;
@@ -513,6 +546,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
             pend = -1;
         }
         running = run;
+        if (!run && looper.playing()) { looper.st = EchoLooper::STOP; wasPlaying = true; }
         if (runStart) kick = true;
         if (rstTrig.process(inputs[RESET_INPUT].getVoltage(), 0.1f, 1.f) | rstBtnTrig.process(params[RESET_PARAM].getValue())) {
             resetFlash = 0.15f;
@@ -559,12 +593,12 @@ struct SynTHBloKEcho : Module, songlink::Member {
 
         freezeNow = params[FREEZE_PARAM].getValue() > 0.5f || inputs[FREEZE_INPUT].getVoltage() > 1.f;
         onNow = params[ON_PARAM].getValue() > 0.5f && !(inputs[BYPASS_INPUT].getVoltage() > 1.f);
-        smooth(freezeSm, freezeNow ? 1.f : 0.f, 0.01f);
-        smooth(onSm, onNow ? 1.f : 0.f, 0.01f);
-        smooth(drySm, params[KILLDRY_PARAM].getValue() > 0.5f ? 0.f : 1.f, 0.01f);
-        smooth(levelSm, params[LEVEL_PARAM].getValue(), 0.01f);
-        smooth(spaceSm, params[SPACE_PARAM].getValue(), 0.01f);
-        smooth(loopSm, params[LOOP_LEVEL_PARAM].getValue(), 0.01f);
+        smooth(freezeSm, freezeNow ? 1.f : 0.f, k10);
+        smooth(onSm, onNow ? 1.f : 0.f, k10);
+        smooth(drySm, params[KILLDRY_PARAM].getValue() > 0.5f ? 0.f : 1.f, k10);
+        smooth(levelSm, params[LEVEL_PARAM].getValue(), k10);
+        smooth(spaceSm, params[SPACE_PARAM].getValue(), k10);
+        smooth(loopSm, params[LOOP_LEVEL_PARAM].getValue(), k10);
 
         const bool storing = params[STORE_PARAM].getValue() > 0.5f;
         for (int s = 0; s < kSlots; s++) {
@@ -576,7 +610,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
             slotPrev[s] = b;
             slotLit[s] = storing ? (blink < 0.125f ? 1.f : 0.f) : s == curSlot && curBank == 0 && bank() == 0 ? 1.f : 0.f;
         }
-        const int pr = presetReq.exchange(-1);
+        const int pr = presetReq.load(std::memory_order_relaxed) >= 0 ? presetReq.exchange(-1) : -1;
         if (pr >= 0) loadPreset(clamp(pr / 16, 0, kBanks - 1), pr % 16);
 
         if (press(1, REC_PARAM, REC_INPUT)) act(0);
@@ -589,6 +623,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
             if (b && !padPrev[c]) {
                 if (gateMode()) gatePad(c, false);
                 else if (movable()) {
+                    wake();
                     if (looper.locked && looper.beats > 0) pend = pend == c ? -1 : c;
                     else jumpTo(c);
                 }
@@ -603,7 +638,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
         looper.recBeats = std::max(0, (int)std::round(params[LEN_PARAM].getValue()));
         float inL = inputs[IN_L_INPUT].getVoltage() / 5.f;
         float inR = inputs[IN_R_INPUT].isConnected() ? inputs[IN_R_INPUT].getVoltage() / 5.f : inL;
-        inPk = std::max(std::max(std::fabs(inL), std::fabs(inR)), inPk * std::exp(-dt / 0.3f));
+        inPk = std::max(std::max(std::fabs(inL), std::fabs(inR)), inPk * kPk);
         const bool pre = params[PREFX_PARAM].getValue() > 0.5f, wetRec = params[ECHOLOOP_PARAM].getValue() > 0.5f;
         chopStep(clamp((int)std::round(params[CHOP_PARAM].getValue()), 1, 8));
         float lL = 0.f, lR = 0.f;
@@ -618,8 +653,8 @@ struct SynTHBloKEcho : Module, songlink::Member {
                 gt = (gateOff >> gc) & 1 ? 0.f : (accent >> gc) & 1 ? 2.f : 1.f;
             }
             if (prevSt == EchoLooper::REC && looper.st != EchoLooper::REC) gateSm = gt;
-            smooth(gateSm, gt, 0.001f);
-            smooth(listenSm, hearIn() && looper.st != EchoLooper::REC && prevSt != EchoLooper::REC ? 1.f : 0.f, 0.004f);
+            smooth(gateSm, gt, k1);
+            smooth(listenSm, hearIn() && looper.st != EchoLooper::REC && prevSt != EchoLooper::REC ? 1.f : 0.f, k4);
             const float g = loopSm * gateSm * (1.f - listenSm);
             lL *= g; lR *= g;
         };
@@ -631,23 +666,37 @@ struct SynTHBloKEcho : Module, songlink::Member {
 
         EchoParams p;
         p.type = curType; p.time = T; p.time2 = T2;
-        smooth(drumSm, bank() == 1 ? 1.f : 0.f, 0.02f);
+        smooth(drumSm, bank() == 1 ? 1.f : 0.f, k20);
         p.fb = std::min(params[FEEDBACK_PARAM].getValue(), 1.f - 0.35f * drumSm);
         p.tone = params[TONE_PARAM].getValue();
         p.mod = params[MOD_PARAM].getValue();
         p.freeze = freezeSm;
         float wL, wR, rl, rr;
-        echo.process((inL + eL) * onSm, (inR + eR) * onSm, p, sr, wL, wR);
-        wL *= typeGain; wR *= typeGain;
-        space.process(wL, wR, sr, rl, rr);
-        wL += rl * spaceSm; wR += rr * spaceSm;
-        float wg = levelSm * (trails ? 1.f : onSm);
+        const float sL = (inL + eL) * onSm * (running ? 1.f : 0.f), sR = (inR + eR) * onSm * (running ? 1.f : 0.f);
+        smooth(runSm, running ? 1.f : 0.f, k4);
+        if (!running && runSm < 1e-3f && !cut) { cut = true; wipe = 0; fbL = fbR = 0.f; }
+        if (cut && wipe >= 0) wipe = echo.wipe(wipe, 64) ? -1 : wipe + 64;
+        if (running && cut) { cut = false; space.ready = false; if (wipe >= 0) while (!echo.wipe(wipe, 4096)) wipe += 4096; wipe = -1; quiet = echo.span(); }
+        if (echo.sr != sr) { const bool fresh = echo.sr <= 0.f; echo.init(sr); quiet = fresh ? echo.span() : 0; }
+        const bool hushed = std::fabs(sL) < 1e-7f && std::fabs(sR) < 1e-7f;
+        if (cut || (hushed && quiet >= echo.span())) {
+            echo.rest(p);
+            wL = wR = 0.f;
+        } else {
+            echo.process(sL, sR, p, sr, wL, wR);
+            wL *= typeGain; wR *= typeGain;
+            space.process(wL, wR, sr, rl, rr);
+            const bool still = hushed && echo.still() && std::max(std::max(std::fabs(wL), std::fabs(wR)), std::max(std::fabs(rl), std::fabs(rr))) < 1e-7f;
+            quiet = still ? quiet + 1 : 0;
+            wL += rl * spaceSm; wR += rr * spaceSm;
+        }
+        float wg = levelSm * (trails ? 1.f : onSm) * runSm;
         wL *= wg; wR *= wg;
         {
-            float lp = 1.f - std::exp(-2.f * (float)M_PI * 160.f * dt);
+            const float lp = kLow;
             hpL += (wL - hpL) * lp; hpR += (wR - hpR) * lp;
             float x = std::max(std::fabs(inL + eL), std::fabs(inR + eR));
-            duckEnv += (x - duckEnv) * (1.f - std::exp(-dt / (x > duckEnv ? 0.002f : 0.15f)));
+            duckEnv += (x - duckEnv) * (x > duckEnv ? kDuckUp : kDuckDn);
             if (drumSm > 1e-3f) {
                 float duck = 1.f - 0.5f * std::min(1.f, 1.5f * duckEnv);
                 auto softCeil = [](float v) {
@@ -672,7 +721,7 @@ struct SynTHBloKEcho : Module, songlink::Member {
             scope[1][w] = 0.5f * (wL + wR);
             scopeW = (w + 1) & (kEchoScope - 1);
         }
-        smooth(masterSm, params[MASTER_PARAM].getValue(), 0.01f);
+        smooth(masterSm, params[MASTER_PARAM].getValue(), k10);
         auto outCeil = [](float v) {
             float a = std::fabs(v);
             return a <= 8.f ? v : std::copysign(8.f + 2.f * std::tanh((a - 8.f) / 2.f), v);
